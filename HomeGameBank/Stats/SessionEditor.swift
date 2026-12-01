@@ -43,11 +43,18 @@ struct SessionEditor: View {
             _start = State(initialValue: began)
             _end = State(initialValue: now)
             _game = State(initialValue: "")
-            _loc = State(initialValue: "")
+            _loc = State(initialValue: Self.lastLocation)
             _buy = State(initialValue: "")
             _out = State(initialValue: "")
             _tips = State(initialValue: "")
         }
+    }
+
+    /// Where the most recent session was played, for new sessions.
+    private static var lastLocation: String {
+        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("sessions.json")
+        guard let d = try? Data(contentsOf: url), let b = try? SessionBackup.decode(d) else { return "" }
+        return b.sessions.max { ($0.date, $0.ts) < ($1.date, $1.ts) }?.loc ?? ""
     }
 
     private static func plain(_ v: Double) -> String { v == v.rounded() ? String(Int(v)) : String(v) }
@@ -70,7 +77,7 @@ struct SessionEditor: View {
                 }
                 Section {
                     SuggestField(title: "Game", text: $game, prompt: "NL Hold'em", suggestions: unique(store.sessions.map(\.game)))
-                    SuggestField(title: "Location", text: $loc, prompt: "", suggestions: unique(store.sessions.map(\.loc)))
+                    LocationPicker(loc: $loc, saved: Self.byUse(store.sessions.map(\.loc)))
                 }
                 Section {
                     MoneyField(title: "Buy-in", text: $buy)
@@ -109,6 +116,13 @@ struct SessionEditor: View {
             }
         }
         .presentationBackground(Theme.surface)
+    }
+
+    /// Most-used first, so the usual spot is at the top of the list.
+    static func byUse(_ a: [String]) -> [String] {
+        var count: [String: Int] = [:]
+        for x in a where !x.trimmingCharacters(in: .whitespaces).isEmpty { count[x, default: 0] += 1 }
+        return count.keys.sorted { count[$0]! != count[$1]! ? count[$0]! > count[$1]! : $0 < $1 }
     }
 
     private func unique(_ a: [String]) -> [String] {
@@ -158,6 +172,32 @@ private struct SuggestField: View {
                 }
                 .accessibilityLabel("Earlier \(title.lowercased())s")
             }
+        }
+    }
+}
+
+/// Location: pick a saved place from the list, or choose "Add new location…" and type one.
+private struct LocationPicker: View {
+    @Binding var loc: String
+    let saved: [String]
+    @State private var adding = false
+    private static let newTag = "\u{1}new"
+
+    var body: some View {
+        let options = loc.isEmpty || saved.contains(loc) || adding ? saved : [loc] + saved
+        Picker("Location", selection: Binding(
+            get: { adding ? Self.newTag : loc },
+            set: { v in
+                if v == Self.newTag { adding = true; loc = "" } else { adding = false; loc = v }
+            })) {
+            Text("None").tag("")
+            ForEach(options, id: \.self) { Text($0).tag($0) }
+            Text("Add new location…").tag(Self.newTag)
+        }
+        .pickerStyle(.menu)
+        .onAppear { if saved.isEmpty && loc.isEmpty { adding = true } }
+        if adding {
+            TextField("New location", text: $loc).autocorrectionDisabled().textInputAutocapitalization(.words)
         }
     }
 }
