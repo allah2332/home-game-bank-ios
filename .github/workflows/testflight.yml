@@ -1,0 +1,119 @@
+# Builds a signed App Store copy of the app on a GitHub Mac and uploads it to TestFlight.
+# Run it from the Actions tab ("TestFlight" > "Run workflow"), or push a tag like v1.0.3.
+#
+# Needs four repository secrets (Settings > Secrets and variables > Actions):
+#   APPLE_TEAM_ID   10-character Team ID (developer.apple.com > Account > Membership details)
+#   ASC_KEY_ID      App Store Connect API key ID
+#   ASC_ISSUER_ID   App Store Connect issuer ID (shown above the keys list)
+#   ASC_KEY_P8      the whole contents of the downloaded AuthKey_XXXX.p8 file
+# Signing is automatic: Xcode creates the certificate and profile with the API key, so nothing
+# has to be exported from a Mac.
+name: TestFlight
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: testflight
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the Apple secrets are set
+        run: |
+          missing=0
+          for v in APPLE_TEAM_ID ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8; do
+            if [ -z "${!v}" ]; then echo "::error::Repository secret $v is not set"; missing=1; fi
+          done
+          exit $missing
+
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Cache Swift packages
+        uses: actions/cache@v4
+        with:
+          path: spm
+          key: spm-${{ hashFiles('project.yml') }}
+
+      - name: Install API key
+        run: |
+          mkdir -p "$RUNNER_TEMP/keys"
+          printf '%s\n' "$ASC_KEY_P8" > "$RUNNER_TEMP/keys/AuthKey_$ASC_KEY_ID.p8"
+          echo "KEY_PATH=$RUNNER_TEMP/keys/AuthKey_$ASC_KEY_ID.p8" >> "$GITHUB_ENV"
+
+      - name: Archive (signed for the App Store)
+        run: |
+          set +e
+          # Each upload needs a higher build number than the last; the run number always goes up.
+          BUILD=$((100 + GITHUB_RUN_NUMBER))
+          echo "BUILD=$BUILD" >> "$GITHUB_ENV"
+          xcodebuild -project HomeGameBank.xcodeproj -scheme HomeGameBank -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath build/HomeGameBank.xcarchive \
+            -clonedSourcePackagesDirPath spm \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CODE_SIGN_STYLE=Automatic CURRENT_PROJECT_VERSION="$BUILD" \
+            archive > archive.log 2>&1
+          status=$?
+          grep -E "error:|\*\* ARCHIVE" archive.log | head -60
+          exit $status
+
+      - name: Upload to TestFlight
+        run: |
+          set +e
+          cat > ExportOptions.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>${APPLE_TEAM_ID}</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>uploadSymbols</key><true/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict></plist>
+          EOF
+          xcodebuild -exportArchive -archivePath build/HomeGameBank.xcarchive \
+            -exportOptionsPlist ExportOptions.plist -exportPath build/export \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            > upload.log 2>&1
+          status=$?
+          grep -iE "error|upload|succeeded|failed" upload.log | head -60
+          [ $status -eq 0 ] && echo "::notice::Build $BUILD uploaded. It shows in TestFlight after Apple finishes processing (about 10-30 minutes)."
+          exit $status
+
+      - name: Remove API key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/keys"
+
+      # Logs go to the ci-testflight branch so they can be read with git.
+      - name: Publish logs
+        if: always()
+        run: |
+          mkdir -p out
+          cp archive.log upload.log out/ 2>/dev/null || true
+          echo "build ${BUILD:-?} for ${GITHUB_SHA}" > out/summary.txt
+          cd out
+          git init -q -b ci-testflight
+          git add -A
+          git -c user.name=ci -c user.email=ci@localhost commit -q -m "TestFlight logs for ${GITHUB_SHA}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}" ci-testflight

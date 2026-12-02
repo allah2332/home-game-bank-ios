@@ -4,7 +4,7 @@ name: iOS build
 
 on:
   push:
-    branches-ignore: [ci-output]
+    branches-ignore: [ci-output, ci-testflight]
   workflow_dispatch:
 
 permissions:
